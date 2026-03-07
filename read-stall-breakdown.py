@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +18,6 @@ CYCLES_RE = re.compile(
     r"^\s*board\.processor\.cores\.core\.commit\.cycleStateCycles\s+([-+]?\d+)\b"
 )
 
-# Hardcoded list of applications
 ALL_APPS = [
     "bwaves",
     "cactuBSSN",
@@ -36,7 +36,6 @@ ALL_APPS = [
     "xz",
 ]
 
-# Preferred display / CSV order
 STATE_ORDER = [
     "CommitSuccess",
     "Squash",
@@ -51,6 +50,22 @@ STATE_ORDER = [
     "NoThreadReady",
     "total",
 ]
+
+# Geomean view excludes "total"
+GEOMEAN_STATE_ORDER = [
+    "CommitSuccess",
+    "Squash",
+    "LoadStall",
+    "StoreStall",
+    "LoadOrder",
+    "StoreOrder",
+    "ROBEmpty",
+    "MemBarrier",
+    "WriteBarrier",
+    "InstructionFault",
+    "NoThreadReady",
+]
+
 
 @dataclass
 class RunStats:
@@ -99,12 +114,10 @@ def parse_run(lines: List[str], idx: int) -> RunStats:
 def pick_run(runs: List[RunStats]) -> RunStats:
     if not runs:
         raise ValueError("No runs found (missing Begin/End markers?)")
-    # default: choose the run with maximum simInsts
     return max(runs, key=lambda r: r.simInsts if r.simInsts is not None else -1)
 
 
 def is_effectively_empty(path: Path) -> bool:
-    """Treat file as empty if size==0 or only whitespace/newlines."""
     try:
         if path.stat().st_size == 0:
             return True
@@ -121,12 +134,6 @@ def read_stats(path: Path) -> RunStats:
 
 
 def get_denominator(rs: RunStats) -> int:
-    """
-    Denominator for percentages:
-      1) commit.cycleStateCycles if present
-      2) cycleStateBreakdown::total if present
-      3) sum of breakdown values
-    """
     if rs.commit_cycleStateCycles is not None and rs.commit_cycleStateCycles > 0:
         return rs.commit_cycleStateCycles
     if rs.commit_breakdown.get("total", 0) > 0:
@@ -135,7 +142,7 @@ def get_denominator(rs: RunStats) -> int:
     return s if s > 0 else 1
 
 
-def pct(cycles: int, denom: int) -> float:
+def pct(cycles: float, denom: float) -> float:
     return 100.0 * float(cycles) / float(denom) if denom > 0 else 0.0
 
 
@@ -160,6 +167,22 @@ def format_table(title: str, rs: RunStats, state_order: List[str]) -> None:
         print(f"{s:<20}{cyc:>20}{pct(cyc, denom):>11.2f}%")
 
 
+def format_float_table(title: str, values: Dict[str, float], state_order: List[str], denom: float) -> None:
+    print(f"\n== {title} ==")
+    print(f"{'State':<20}{'Cycles':>20}{'Percent':>12}")
+    print("-" * 52)
+
+    for s in state_order:
+        if s in values:
+            cyc = values[s]
+            print(f"{s:<20}{cyc:>20.3f}{pct(cyc, denom):>11.2f}%")
+
+    extras = sorted(set(values.keys()) - set(state_order))
+    for s in extras:
+        cyc = values[s]
+        print(f"{s:<20}{cyc:>20.3f}{pct(cyc, denom):>11.2f}%")
+
+
 def format_equal_weight_table(
     title: str,
     mean_pct: Dict[str, float],
@@ -167,15 +190,6 @@ def format_equal_weight_table(
     equal_total_cycles_avg: Optional[float],
     baseline_equal_total_cycles: Optional[float],
 ) -> Dict[str, float]:
-    """
-    Prints equal-weight table (Percent) and optionally baseline-normalized %.
-
-    BaselineNorm is defined as:
-      BaselineNorm_s = Percent_s * (equal_total_cycles_avg / baseline_equal_total_cycles)
-
-    So if you run the baseline design and pass baseline_equal_total_cycles equal to its
-    printed equal_total_cycles_avg, then Percent == BaselineNorm for baseline.
-    """
     print(f"\n== {title} ==")
 
     baseline_norm_pct: Dict[str, float] = {}
@@ -203,7 +217,6 @@ def format_equal_weight_table(
         print("-" * 32)
 
     def baseline_norm_for_state(st: str) -> float:
-        # Percent_s * (equal_total_cycles_avg / baseline_equal_total_cycles)
         return mean_pct.get(st, 0.0) * (float(equal_total_cycles_avg) / float(baseline_equal_total_cycles))
 
     for s in state_order:
@@ -232,6 +245,12 @@ def add_dict_sum(dst: Dict[str, int], src: Dict[str, int]) -> None:
         dst[k] = dst.get(k, 0) + int(v)
 
 
+def geomean(values: List[float]) -> float:
+    if not values:
+        return 0.0
+    return math.exp(sum(math.log(v + 1.0) for v in values) / len(values)) - 1.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root", help="Root results directory")
@@ -243,10 +262,14 @@ def main():
         type=float,
         default=None,
         help=(
-            "Baseline design's equal_total_cycles_avg (a single number). "
-            "Use the printed equal_total_cycles_avg from the baseline run. "
+            "Baseline design's equal_total_cycles_avg. "
             "If set, __EQUAL__ row will include *_pct_baselineNorm."
         ),
+    )
+    ap.add_argument(
+        "--silent",
+        action="store_true",
+        help="Do not print per-application statistics (only print suite summaries).",
     )
     args = ap.parse_args()
 
@@ -256,16 +279,12 @@ def main():
     per_app: Dict[str, RunStats] = {}
     all_states_seen = set(STATE_ORDER)
 
-    # Time-weighted aggregate (sum of cycles)
     agg_breakdown: Dict[str, int] = {}
     agg_cycles = 0
     agg_insts = 0
 
-    # Equal-weight aggregate (mean of per-app percentages)
     sum_pct_by_state: Dict[str, float] = {}
     n_apps_used = 0
-
-    # Equal-weight total cycles scalar: average denom across apps
     sum_denoms = 0.0
 
     for app in apps:
@@ -291,21 +310,18 @@ def main():
         per_app[app] = rs
         all_states_seen.update(rs.commit_breakdown.keys())
 
-        # Per-app table
-        format_table(app, rs, STATE_ORDER)
+        if not args.silent:
+            format_table(app, rs, STATE_ORDER)
 
-        # Time-weighted totals
         add_dict_sum(agg_breakdown, rs.commit_breakdown)
         if rs.commit_cycleStateCycles is not None:
             agg_cycles += rs.commit_cycleStateCycles
         if rs.simInsts is not None:
             agg_insts += rs.simInsts
 
-        # Equal-weight accumulation
         denom_i = float(get_denominator(rs))
         sum_denoms += denom_i
 
-        # Add this app's % for each state present (missing states are treated as 0% implicitly)
         for st, cyc in rs.commit_breakdown.items():
             sum_pct_by_state[st] = sum_pct_by_state.get(st, 0.0) + pct(int(cyc), int(denom_i))
 
@@ -314,7 +330,9 @@ def main():
     extras = sorted(all_states_seen - set(STATE_ORDER))
     final_state_order = STATE_ORDER + extras
 
-    # Build time-weighted TOTAL
+    geomean_extras = [s for s in extras if s != "total"]
+    final_geomean_state_order = GEOMEAN_STATE_ORDER + geomean_extras
+
     agg = RunStats(
         run_index=-1,
         simInsts=agg_insts if agg_insts > 0 else None,
@@ -322,13 +340,23 @@ def main():
         commit_cycleStateCycles=agg_cycles if agg_cycles > 0 else None,
     )
 
-    # Build equal-weight mean percentages
     mean_pct: Dict[str, float] = {}
     equal_total_cycles_avg: Optional[float] = None
     if n_apps_used > 0:
         for st in all_states_seen:
             mean_pct[st] = sum_pct_by_state.get(st, 0.0) / float(n_apps_used)
         equal_total_cycles_avg = sum_denoms / float(n_apps_used)
+
+    geo_cycles: Dict[str, float] = {}
+    geo_denom = 0.0
+    if n_apps_used > 0:
+        for st in final_geomean_state_order:
+            vals = []
+            for app in apps:
+                if app in per_app:
+                    vals.append(float(per_app[app].commit_breakdown.get(st, 0)))
+            geo_cycles[st] = geomean(vals)
+        geo_denom = sum(geo_cycles.values())
 
     if per_app:
         format_table("SUITE TOTAL (time-weighted; sum over apps)", agg, final_state_order)
@@ -340,11 +368,17 @@ def main():
             equal_total_cycles_avg,
             args.baseline_equal_total_cycles,
         )
+
+        format_float_table(
+            f"SUITE GEOMEAN-CYCLES (geomean of raw cycles; N={n_apps_used}; excludes total)",
+            geo_cycles,
+            final_geomean_state_order,
+            geo_denom,
+        )
     else:
         print("\nNo completed apps parsed (all missing/empty/failed). CSV will still be written with header only.")
         baseline_norm_pct = {}
 
-    # CSV
     base_cols = ["design", "app", "selected_run", "simInsts", "cycleStateCycles", "denom", "agg_mode"]
     cyc_cols = final_state_order
     pct_cols = [f"{s}_pct" for s in final_state_order]
@@ -366,7 +400,7 @@ def main():
             cyc = rs.commit_breakdown.get(s, 0)
             row[s] = cyc
             row[f"{s}_pct"] = round(pct(int(cyc), int(denom)), 6)
-            row[f"{s}_pct_baselineNorm"] = ""  # only for __EQUAL__
+            row[f"{s}_pct_baselineNorm"] = ""
         return row
 
     def row_for_equal(appname: str) -> Dict[str, object]:
@@ -375,17 +409,38 @@ def main():
             "app": appname,
             "selected_run": "",
             "simInsts": "",
-            # Store the equal-weight scalar here so you can reuse it as baseline input later.
             "cycleStateCycles": round(equal_total_cycles_avg, 6) if equal_total_cycles_avg is not None else "",
             "denom": round(equal_total_cycles_avg, 6) if equal_total_cycles_avg is not None else "",
             "agg_mode": "equal_weight_mean_pct",
         }
         for s in final_state_order:
-            row[s] = ""  # cycles not meaningful for equal-weight row
+            row[s] = ""
             row[f"{s}_pct"] = round(mean_pct.get(s, 0.0), 6)
             row[f"{s}_pct_baselineNorm"] = (
                 round(baseline_norm_pct.get(s, 0.0), 6) if baseline_norm_pct else ""
             )
+        return row
+
+    def row_for_geomean(appname: str) -> Dict[str, object]:
+        row: Dict[str, object] = {
+            "design": args.design,
+            "app": appname,
+            "selected_run": "",
+            "simInsts": "",
+            "cycleStateCycles": round(geo_denom, 6) if geo_denom > 0 else "",
+            "denom": round(geo_denom, 6) if geo_denom > 0 else "",
+            "agg_mode": "geomean_raw_cycles",
+        }
+        for s in final_state_order:
+            if s == "total":
+                row[s] = ""
+                row[f"{s}_pct"] = ""
+                row[f"{s}_pct_baselineNorm"] = ""
+            else:
+                cyc = geo_cycles.get(s, 0.0)
+                row[s] = round(cyc, 6)
+                row[f"{s}_pct"] = round(pct(cyc, geo_denom), 6) if geo_denom > 0 else ""
+                row[f"{s}_pct_baselineNorm"] = ""
         return row
 
     csv_path = Path(args.csv_out)
@@ -393,17 +448,29 @@ def main():
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
 
-        # Per-app rows
         for app in apps:
             if app in per_app:
                 w.writerow(row_for_cycles(app, per_app[app], agg_mode="per_app"))
 
-        # Suite rows
         if per_app:
             w.writerow(row_for_cycles("__TOTAL__", agg, agg_mode="time_weighted_sum"))
             w.writerow(row_for_equal("__EQUAL__"))
+            w.writerow(row_for_geomean("__GEOMEAN__"))
+
+    # Separate geomean-only CSV
+    geomean_csv_path = csv_path.parent / f"geomean_{args.design}.csv"
+    with geomean_csv_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["stall_reason", "cycles", "percent"])
+        w.writeheader()
+        for s in final_geomean_state_order:
+            w.writerow({
+                "stall_reason": s,
+                "cycles": round(geo_cycles.get(s, 0.0), 6),
+                "percent": round(pct(geo_cycles.get(s, 0.0), geo_denom), 6) if geo_denom > 0 else "",
+            })
 
     print(f"\nCSV written to: {csv_path.resolve()}")
+    print(f"Geomean CSV written to: {geomean_csv_path.resolve()}")
 
 
 if __name__ == "__main__":
